@@ -64,7 +64,10 @@ Frame format
     notify  (desk -> host):   F2 F2 <op> <len> <payload...> <chk> 7E
     chk = (op + len + sum(payload)) & 0xFF
 
-Height is reported in 0.1 mm increments, big-endian (UNCONFIRMED units).
+Height notifications carry a big-endian uint16 whose units vary by firmware:
+0.1 INCH on the Apex Pro (confirmed live, see above), 0.1 mm per the Uplift
+community docs. calibration.raw_units_per_inch absorbs the difference, and
+`cadence setup` derives it from the desk's own display.
 """
 
 from __future__ import annotations
@@ -105,7 +108,7 @@ class Op(IntEnum):
     STOP = 0x2B
 
     # Notification opcodes
-    NOTIFY_HEIGHT = 0x01  # payload: [unknown, hi, lo] -> raw height (0.1mm)
+    NOTIFY_HEIGHT = 0x01  # payload: [hi, lo, status] -> raw height (0.1in on Apex Pro)
     NOTIFY_LIMITS = 0x07  # payload: [max_hi, max_lo, min_hi, min_lo] in mm
 
 
@@ -173,7 +176,7 @@ class Notification:
 
 @dataclass
 class HeightReading:
-    raw: int  # device units (assumed 0.1 mm)
+    raw: int  # device units; scale is calibration.raw_units_per_inch (0.1in on Apex Pro)
 
 
 def parse_frame(data: bytes) -> Notification | None:
