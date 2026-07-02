@@ -18,7 +18,7 @@ from datetime import datetime
 from . import notify, presence, protocol, safety
 from .ble import DeskClient
 from .config import DAY_NAMES, Config, validate as validate_config
-from .state import State, load as load_state, save as save_state
+from .state import State, load as load_state, mutate as mutate_state
 
 log = logging.getLogger("cadence.scheduler")
 
@@ -424,15 +424,14 @@ async def run(cfg: Config) -> None:
 
     # Arm-on-start policy: state.enabled gates movement. require_manual_enable
     # means the daemon starts disarmed until `cadence resume`.
-    st = load_state()
+    def _arm(st: State) -> None:
+        st.enabled = not cfg.safety.require_manual_enable_on_start
+        st.paused = False
+        st.daemon_pid = _getpid()
+
+    mutate_state(_arm)
     if cfg.safety.require_manual_enable_on_start:
-        st.enabled = False
         log.info("started disarmed (require_manual_enable_on_start); run `cadence resume`")
-    else:
-        st.enabled = True
-    st.paused = False
-    st.daemon_pid = _getpid()
-    save_state(st)
 
     # CLI control commands (next/pause/resume/snooze) send SIGUSR1 after
     # writing state so the daemon reacts immediately instead of waiting out
@@ -484,25 +483,30 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
     def on_height(reading: protocol.HeightReading) -> None:
         # Detect manual moves: a height change we didn't command.
         # The desk streams ~5Hz once polled; skip the disk write when nothing
-        # changed.
-        s = load_state()
-        prev = s.last_known_raw_height
-        if prev == reading.raw:
+        # changed (the lock-free pre-check is safe — apply re-checks inside
+        # the mutate lock).
+        if load_state().last_known_raw_height == reading.raw:
             return
-        s.last_known_raw_height = reading.raw
-        cal = cfg.calibration
-        s.last_known_inches = protocol.raw_to_inches(reading.raw, cal.raw_units_per_inch, cal.offset_inches)
-        if (
-            not captain._commanded_move
-            and prev is not None
-            and abs(reading.raw - prev) > cal.raw_units_per_inch * 0.3  # >0.3in jump
-        ):
-            s.last_manual_move_at = time.time()
-            if cfg.behavior.reset_timer_on_manual_move:
-                s.phase_started_at = time.time()
-                s.posture = "unknown"  # re-establish from new height
-            log.info("manual move detected (raw %s -> %s); timer reset", prev, reading.raw)
-        save_state(s)
+
+        def apply(s: State) -> None:
+            prev = s.last_known_raw_height
+            if prev == reading.raw:
+                return
+            s.last_known_raw_height = reading.raw
+            cal = cfg.calibration
+            s.last_known_inches = protocol.raw_to_inches(reading.raw, cal.raw_units_per_inch, cal.offset_inches)
+            if (
+                not captain._commanded_move
+                and prev is not None
+                and abs(reading.raw - prev) > cal.raw_units_per_inch * 0.3  # >0.3in jump
+            ):
+                s.last_manual_move_at = time.time()
+                if cfg.behavior.reset_timer_on_manual_move:
+                    s.phase_started_at = time.time()
+                    s.posture = "unknown"  # re-establish from new height
+                log.info("manual move detected (raw %s -> %s); timer reset", prev, reading.raw)
+
+        mutate_state(apply)
 
     client = DeskClient(cfg.device, on_height=on_height)
     captain = Captain(cfg, client)
@@ -542,11 +546,14 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                     )
                 else:
                     log.info("user returned after idle; resetting phase timer")
-                if cfg.presence.reset_timer_on_return and derived in ("sit", "stand"):
-                    begin_phase(st, derived, now)
-                else:
-                    st.posture = derived
-                save_state(st)
+
+                def on_return(s: State) -> None:
+                    if cfg.presence.reset_timer_on_return and derived in ("sit", "stand"):
+                        begin_phase(s, derived, now)
+                    else:
+                        s.posture = derived
+
+                st = mutate_state(on_return)
             was_idle = is_idle
 
             # Ease in when quiet hours lift: the desk held still all night, so
@@ -558,8 +565,7 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
             if was_quiet and not is_quiet:
                 cur = captain.current_inches()
                 derived = nearest_posture(cfg, cur) if cur is not None else st.posture
-                begin_phase(st, derived, now)
-                save_state(st)
+                st = mutate_state(lambda s: begin_phase(s, derived, now))
                 log.info("quiet hours ended; resetting phase timer (posture=%s)", derived)
             was_quiet = is_quiet
 
@@ -572,8 +578,8 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                 continue
 
             if action.kind == "establish":
-                begin_phase(st, nearest_posture(captain.cfg, captain.current_inches()), now)
-                save_state(st)
+                derived = nearest_posture(captain.cfg, captain.current_inches())
+                st = mutate_state(lambda s: begin_phase(s, derived, now))
                 log.info("established posture=%s", st.posture)
                 continue
 
@@ -582,20 +588,26 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                 try:
                     moved = await captain.transition(st, target, action.reason)
                 except MoveInterrupted as e:
-                    st = load_state()
-                    st.pending = None
-                    st.interrupt_streak += 1
-                    if st.interrupt_streak >= 2:
-                        # Two vetoes of the same transition: they mean it.
-                        # Restart the current phase and stop asking.
+
+                    def on_veto(s: State) -> None:
+                        s.pending = None
+                        s.interrupt_streak += 1
+                        if s.interrupt_streak >= 2:
+                            # Two vetoes of the same transition: they mean it.
+                            # Restart the current phase and stop asking.
+                            s.phase_started_at = time.time()
+                            s.snooze_until = None
+                            s.interrupt_streak = 0
+                        else:
+                            s.snooze_until = time.time() + cfg.behavior.snooze_minutes * 60
+
+                    st = mutate_state(on_veto)
+                    if st.snooze_until is None:
                         log.info("second veto (%s); restarting %s phase", e, st.posture)
                         notify.notify(
                             "cadence",
                             f"Understood — restarting your {st.posture} timer.",
                         )
-                        st.phase_started_at = time.time()
-                        st.snooze_until = None
-                        st.interrupt_streak = 0
                     else:
                         mins = cfg.behavior.snooze_minutes
                         log.info("user interrupted the move (%s); snoozing %.0fm", e, mins)
@@ -603,16 +615,20 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                             "cadence",
                             f"Got it — staying put. I'll ask again in {mins:.0f} minutes.",
                         )
-                        st.snooze_until = time.time() + mins * 60
-                    save_state(st)
                     continue
                 except CollisionDetected as e:
                     log.error("collision during transition: %s", e)
-                    st = load_state()
-                    st.pending = None
-                    st.collision_streak += 1
-                    if st.collision_streak >= cfg.safety.collision_pause_threshold:
-                        st.paused = True
+
+                    def on_collision(s: State) -> None:
+                        s.pending = None
+                        s.collision_streak += 1
+                        if s.collision_streak >= cfg.safety.collision_pause_threshold:
+                            s.paused = True
+                        else:
+                            s.snooze_until = time.time() + 300
+
+                    st = mutate_state(on_collision)
+                    if st.paused:
                         log.error(
                             "%d consecutive collisions; pausing automation",
                             st.collision_streak,
@@ -624,22 +640,22 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                             "then run `cadence resume`.",
                         )
                     else:
-                        st.snooze_until = time.time() + 300
                         notify.notify("cadence", f"Desk stopped short: {e}. Snoozing 5m.")
-                    save_state(st)
                     continue
+
                 # consume one-shot + reset cycle bookkeeping
-                st = load_state()
-                st.pending = None
-                st.snooze_until = None
-                if moved:
-                    begin_phase(st, target, time.time())
-                    st.last_auto_move_at = time.time()
-                    st.collision_streak = 0
-                else:
+                def on_complete(s: State) -> None:
+                    s.pending = None
+                    s.snooze_until = None
+                    if moved:
+                        begin_phase(s, target, time.time())
+                        s.last_auto_move_at = time.time()
+                        s.collision_streak = 0
+
+                st = mutate_state(on_complete)
+                if not moved:
                     # Blocked by a safety guard; don't spin on it.
                     await _sleep_until_woken(wake, POLL_CAP_SECONDS)
-                save_state(st)
                 continue
 
 

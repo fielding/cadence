@@ -44,6 +44,24 @@ def test_mutate_applies_and_persists(tmp_path):
     assert statemod.load(path).paused is True
 
 
+def test_mutate_serializes_concurrent_writers(tmp_path):
+    """Interleaved read-modify-writes must never lose an update — the daemon
+    streams height observations while the CLI writes control intents like
+    `cadence pause`, and dropping one of those is a safety problem."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "state.json"
+    statemod.save(State(), path)
+
+    def bump(_):
+        statemod.mutate(lambda s: setattr(s, "collision_streak", s.collision_streak + 1), path)
+
+    n = 200
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(bump, range(n)))
+    assert statemod.load(path).collision_streak == n
+
+
 # --- config ------------------------------------------------------------------
 
 def test_config_missing_file_gives_defaults(tmp_path):
