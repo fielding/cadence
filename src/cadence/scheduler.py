@@ -46,6 +46,19 @@ def nearest_posture(cfg: Config, inches: float | None) -> str:
     return "sit"
 
 
+def begin_phase(st: State, posture: str, now: float) -> None:
+    """Start a fresh phase in `posture`.
+
+    Bookkeeping tied to the previous due transition — a pending snooze, the
+    veto streak — is void once a new phase begins; clear it here so a veto
+    from days ago is never counted as "consecutive" with the next one.
+    """
+    st.posture = posture
+    st.phase_started_at = now
+    st.snooze_until = None
+    st.interrupt_streak = 0
+
+
 # --- Working hours -----------------------------------------------------------
 
 def _minutes(hhmm: str) -> int:
@@ -529,9 +542,10 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                     )
                 else:
                     log.info("user returned after idle; resetting phase timer")
-                st.posture = derived
-                if cfg.presence.reset_timer_on_return and st.posture in ("sit", "stand"):
-                    st.phase_started_at = now
+                if cfg.presence.reset_timer_on_return and derived in ("sit", "stand"):
+                    begin_phase(st, derived, now)
+                else:
+                    st.posture = derived
                 save_state(st)
             was_idle = is_idle
 
@@ -544,9 +558,7 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
             if was_quiet and not is_quiet:
                 cur = captain.current_inches()
                 derived = nearest_posture(cfg, cur) if cur is not None else st.posture
-                st.posture = derived
-                st.phase_started_at = now
-                st.snooze_until = None
+                begin_phase(st, derived, now)
                 save_state(st)
                 log.info("quiet hours ended; resetting phase timer (posture=%s)", derived)
             was_quiet = is_quiet
@@ -560,8 +572,7 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                 continue
 
             if action.kind == "establish":
-                st.posture = nearest_posture(captain.cfg, captain.current_inches())
-                st.phase_started_at = now
+                begin_phase(st, nearest_posture(captain.cfg, captain.current_inches()), now)
                 save_state(st)
                 log.info("established posture=%s", st.posture)
                 continue
@@ -622,11 +633,9 @@ async def _run_connected(cfg: Config, wake: asyncio.Event) -> None:
                 st.pending = None
                 st.snooze_until = None
                 if moved:
-                    st.posture = target
-                    st.phase_started_at = time.time()
+                    begin_phase(st, target, time.time())
                     st.last_auto_move_at = time.time()
                     st.collision_streak = 0
-                    st.interrupt_streak = 0
                 else:
                     # Blocked by a safety guard; don't spin on it.
                     await _sleep_until_woken(wake, POLL_CAP_SECONDS)
