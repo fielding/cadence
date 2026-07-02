@@ -195,3 +195,34 @@ def test_nearest_posture_classifies_collision_limbo_as_stand():
     assert scheduler.nearest_posture(cfg, 41.6) == "stand"
     assert scheduler.nearest_posture(cfg, 30.0) == "sit"
     assert scheduler.nearest_posture(cfg, None) == "sit"  # safe default
+
+
+def test_begin_phase_voids_prior_transition_bookkeeping():
+    # A veto belongs to the transition it vetoed. When a fresh phase starts
+    # (establish, idle return, quiet hours ending), the snooze and the veto
+    # streak must not leak into a transition hours or days later.
+    st = State(
+        enabled=True,
+        posture="sit",
+        phase_started_at=100.0,
+        snooze_until=9999.0,
+        interrupt_streak=1,
+    )
+    scheduler.begin_phase(st, "stand", now=500.0)
+    assert st.posture == "stand"
+    assert st.phase_started_at == 500.0
+    assert st.snooze_until is None
+    assert st.interrupt_streak == 0
+
+
+def test_begin_phase_starts_a_full_phase():
+    cfg = Config()
+    st = _armed_state()
+    scheduler.begin_phase(st, "sit", now=1000.0)
+    # Immediately after, nothing is due: the next transition is a phase away.
+    action = scheduler.decide(cfg, st, now=1000.0 + 60, idle_seconds=0.0)
+    assert action.kind == "sleep"
+    action = scheduler.decide(cfg, st, now=1000.0 + cfg.schedule.sit_minutes * 60 + 1,
+                              idle_seconds=0.0)
+    assert action.kind == "transition"
+    assert action.target_posture == "stand"

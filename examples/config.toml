@@ -31,6 +31,9 @@ do_not_move_if_user_recently_moved_desk = true
 recent_manual_move_grace_seconds = 300
 # Refuse absolute moves when the current height can't be read.
 refuse_move_without_height = true
+# After this many consecutive collisions, pause automation entirely (until
+# `cadence resume`) instead of retrying into the obstruction every snooze.
+collision_pause_threshold = 3
 
 [working_hours]
 enabled = false

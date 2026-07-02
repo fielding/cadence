@@ -8,11 +8,13 @@ tick. Kept deliberately simple (a single JSON file with atomic writes) per the
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -84,9 +86,36 @@ def save(state: State, path: Path | None = None, *, clock: float | None = None) 
     return path
 
 
+@contextmanager
+def _locked(path: Path):
+    """Exclusive advisory lock scoped to one state file.
+
+    The daemon and the CLI are separate processes that both read-modify-write
+    state.json; without this, a `cadence pause` can be silently lost to a
+    concurrent height-observation write. The lock lives in a sidecar file so
+    the atomic rename in save() never replaces the inode being locked.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def mutate(fn, path: Path | None = None) -> State:
-    """Load, apply fn(state), save, return the updated state."""
-    st = load(path)
-    fn(st)
-    save(st, path)
+    """Load, apply fn(state), save, return the updated state.
+
+    The whole read-modify-write happens under an exclusive cross-process
+    lock: ALL writers (daemon and CLI alike) must go through mutate so that
+    no update is lost. Plain load() stays lock-free — save() renames
+    atomically, so readers always see a complete file.
+    """
+    path = path or paths.state_file()
+    with _locked(path):
+        st = load(path)
+        fn(st)
+        save(st, path)
     return st

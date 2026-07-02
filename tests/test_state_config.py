@@ -44,6 +44,24 @@ def test_mutate_applies_and_persists(tmp_path):
     assert statemod.load(path).paused is True
 
 
+def test_mutate_serializes_concurrent_writers(tmp_path):
+    """Interleaved read-modify-writes must never lose an update — the daemon
+    streams height observations while the CLI writes control intents like
+    `cadence pause`, and dropping one of those is a safety problem."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "state.json"
+    statemod.save(State(), path)
+
+    def bump(_):
+        statemod.mutate(lambda s: setattr(s, "collision_streak", s.collision_streak + 1), path)
+
+    n = 200
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(bump, range(n)))
+    assert statemod.load(path).collision_streak == n
+
+
 # --- config ------------------------------------------------------------------
 
 def test_config_missing_file_gives_defaults(tmp_path):
@@ -92,3 +110,41 @@ def test_collision_streak_round_trips_and_defaults_zero(tmp_path):
 
 def test_collision_pause_threshold_default():
     assert cfgmod.Config().safety.collision_pause_threshold == 3
+
+
+# --- config validation ---------------------------------------------------------
+
+def test_validate_default_config_is_clean():
+    assert cfgmod.validate(cfgmod.Config()) == []
+
+
+def test_validate_rejects_malformed_times():
+    cfg = cfgmod.Config()
+    cfg.working_hours.enabled = True
+    cfg.working_hours.start = "9am"
+    cfg.quiet_hours.enabled = True
+    cfg.quiet_hours.end = "25:00"
+    errors = cfgmod.validate(cfg)
+    assert any("working_hours.start" in e for e in errors)
+    assert any("quiet_hours.end" in e for e in errors)
+
+
+def test_validate_skips_disabled_sections():
+    cfg = cfgmod.Config()
+    cfg.working_hours.start = "whenever"  # broken, but the feature is off
+    assert cfgmod.validate(cfg) == []
+
+
+def test_validate_rejects_unknown_day_names():
+    cfg = cfgmod.Config()
+    cfg.working_hours.enabled = True
+    cfg.working_hours.days = ["mon", "monday"]
+    errors = cfgmod.validate(cfg)
+    assert any("monday" in e for e in errors)
+
+
+def test_validate_rejects_heights_outside_safety_bounds():
+    cfg = cfgmod.Config()
+    cfg.heights.stand_inches = 55.0  # above max_height_inches = 50
+    errors = cfgmod.validate(cfg)
+    assert any("stand_inches" in e for e in errors)
