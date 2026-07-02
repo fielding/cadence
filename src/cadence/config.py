@@ -62,6 +62,10 @@ class Safety:
     collision_pause_threshold: int = 3
 
 
+# Ordered to match datetime.weekday() (0 = Monday).
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
 @dataclass
 class WorkingHours:
     enabled: bool = False
@@ -157,6 +161,59 @@ class Config:
     presence: Presence = field(default_factory=Presence)
     calibration: Calibration = field(default_factory=Calibration)
     device: Device = field(default_factory=Device)
+
+
+# --- Validation ---------------------------------------------------------------
+
+def _hhmm_error(label: str, value: str) -> str | None:
+    parts = value.split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return None
+    return f"{label} = {value!r} is not a valid HH:MM time"
+
+
+def validate(cfg: Config) -> list[str]:
+    """Config mistakes that would otherwise surface as crashes or silent
+    no-ops deep inside the daemon loop. Returns human-readable errors;
+    empty means the config is safe to run.
+
+    Only enabled sections are checked — a malformed string in a feature the
+    user has switched off shouldn't stop the daemon.
+    """
+    errors: list[str] = []
+    if cfg.working_hours.enabled:
+        for label, value in (
+            ("working_hours.start", cfg.working_hours.start),
+            ("working_hours.end", cfg.working_hours.end),
+        ):
+            if err := _hhmm_error(label, value):
+                errors.append(err)
+        for day in cfg.working_hours.days:
+            if day.lower() not in DAY_NAMES:
+                errors.append(
+                    f"working_hours.days contains {day!r} "
+                    f"(expected one of {', '.join(DAY_NAMES)})"
+                )
+    if cfg.quiet_hours.enabled:
+        for label, value in (
+            ("quiet_hours.start", cfg.quiet_hours.start),
+            ("quiet_hours.end", cfg.quiet_hours.end),
+        ):
+            if err := _hhmm_error(label, value):
+                errors.append(err)
+    for label, value in (
+        ("heights.sit_inches", cfg.heights.sit_inches),
+        ("heights.stand_inches", cfg.heights.stand_inches),
+    ):
+        if not cfg.safety.min_height_inches <= value <= cfg.safety.max_height_inches:
+            errors.append(
+                f"{label} = {value} is outside the safety bounds "
+                f"[{cfg.safety.min_height_inches}, {cfg.safety.max_height_inches}]; "
+                "every move would be clamped"
+            )
+    return errors
 
 
 # --- (de)serialization -------------------------------------------------------

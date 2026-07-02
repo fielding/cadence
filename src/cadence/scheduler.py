@@ -17,14 +17,12 @@ from datetime import datetime
 
 from . import notify, presence, protocol, safety
 from .ble import DeskClient
-from .config import Config
+from .config import DAY_NAMES, Config, validate as validate_config
 from .state import State, load as load_state, save as save_state
 
 log = logging.getLogger("cadence.scheduler")
 
 POLL_CAP_SECONDS = 30.0  # never sleep longer than this so control intents land fast
-
-_DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
 def opposite(posture: str) -> str:
@@ -60,7 +58,7 @@ def within_working_hours(cfg: Config, now: float) -> bool:
     if not wh.enabled:
         return True
     dt = datetime.fromtimestamp(now)
-    day = _DAY_NAMES[dt.weekday()]
+    day = DAY_NAMES[dt.weekday()]
     if day not in [d.lower() for d in wh.days]:
         return False
     cur = dt.hour * 60 + dt.minute
@@ -406,6 +404,10 @@ async def run(cfg: Config) -> None:
             "(or set device.verified = true in config if you've proven the "
             "protocol yourself)"
         )
+    # Fail fast on a broken config: a malformed time string would otherwise
+    # blow up mid-loop and be misdiagnosed as a BLE drop, reconnecting forever.
+    if problems := validate_config(cfg):
+        raise SystemExit("config errors:\n  " + "\n  ".join(problems))
 
     # Arm-on-start policy: state.enabled gates movement. require_manual_enable
     # means the daemon starts disarmed until `cadence resume`.

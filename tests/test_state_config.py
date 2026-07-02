@@ -92,3 +92,41 @@ def test_collision_streak_round_trips_and_defaults_zero(tmp_path):
 
 def test_collision_pause_threshold_default():
     assert cfgmod.Config().safety.collision_pause_threshold == 3
+
+
+# --- config validation ---------------------------------------------------------
+
+def test_validate_default_config_is_clean():
+    assert cfgmod.validate(cfgmod.Config()) == []
+
+
+def test_validate_rejects_malformed_times():
+    cfg = cfgmod.Config()
+    cfg.working_hours.enabled = True
+    cfg.working_hours.start = "9am"
+    cfg.quiet_hours.enabled = True
+    cfg.quiet_hours.end = "25:00"
+    errors = cfgmod.validate(cfg)
+    assert any("working_hours.start" in e for e in errors)
+    assert any("quiet_hours.end" in e for e in errors)
+
+
+def test_validate_skips_disabled_sections():
+    cfg = cfgmod.Config()
+    cfg.working_hours.start = "whenever"  # broken, but the feature is off
+    assert cfgmod.validate(cfg) == []
+
+
+def test_validate_rejects_unknown_day_names():
+    cfg = cfgmod.Config()
+    cfg.working_hours.enabled = True
+    cfg.working_hours.days = ["mon", "monday"]
+    errors = cfgmod.validate(cfg)
+    assert any("monday" in e for e in errors)
+
+
+def test_validate_rejects_heights_outside_safety_bounds():
+    cfg = cfgmod.Config()
+    cfg.heights.stand_inches = 55.0  # above max_height_inches = 50
+    errors = cfgmod.validate(cfg)
+    assert any("stand_inches" in e for e in errors)
